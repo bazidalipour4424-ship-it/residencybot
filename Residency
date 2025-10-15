@@ -1,0 +1,127 @@
+import os
+import logging
+from telegram import Update
+from telegram.ext import Updater, CommandHandler, CallbackContext
+from datetime import datetime, timedelta
+
+# فعال‌سازی لاگ
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# داده‌ها در حافظه
+data = {}
+
+def load_data():
+    if os.path.exists("data_store.txt"):
+        try:
+            import json
+            with open("data_store.txt", "r", encoding="utf-8") as f:
+                j = json.load(f)
+                return j
+        except Exception as e:
+            logger.error("خطا در بارگذاری داده‌ها: %s", e)
+    return {}
+
+def save_data():
+    try:
+        import json
+        with open("data_store.txt", "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.error("خطا در ذخیره داده‌ها: %s", e)
+
+def start(update: Update, context: CallbackContext):
+    update.message.reply_text("سلام! من بات FocusRanger هستم. هر روز /log مقدار رو بفرست تا ساعت مطالعه‌ت رو ذخیره کنم.")
+
+def log_hours(update: Update, context: CallbackContext):
+    user = update.effective_user
+    user_id = str(user.id)
+    name = user.full_name
+
+    if len(context.args) != 1:
+        update.message.reply_text("لطفاً به این شکل بنویس: `/log 5.5`")
+        return
+
+    try:
+        hours = float(context.args[0])
+    except ValueError:
+        update.message.reply_text("مقادیر ساعت باید عدد باشند، مثل `4.0` یا `3.5`.")
+        return
+
+    date_str = datetime.now().strftime("%Y-%m-%d")
+
+    if user_id not in data:
+        data[user_id] = {"name": name, "logs": {}}
+    data[user_id]["name"] = name
+    data[user_id]["logs"][date_str] = data[user_id]["logs"].get(date_str, 0) + hours
+
+    save_data()
+
+    update.message.reply_text(f"{hours:.1f} ساعت در {date_str} برای {name} ثبت شد ✅")
+
+def send_weekly_report(context: CallbackContext):
+    today = datetime.now().date()
+    start_day = today - timedelta(days=7)
+
+    lines = []
+    total_group = 0.0
+
+    for user_id, u in data.items():
+        name = u.get("name", "—")
+        logs = u.get("logs", {})
+        s = 0.0
+        for date_str, h in logs.items():
+            d = datetime.strptime(date_str, "%Y-%m-%d").date()
+            if d > start_day and d <= today:
+                s += h
+        lines.append(f"{name}: {s:.1f} ساعت")
+        total_group += s
+
+    if not lines:
+        text = "هیچ داده‌ای برای گزارش هفتگی وجود ندارد."
+    else:
+        text = "📊 گزارش هفتگی مطالعه:\n\n"
+        text += "\n".join(lines)
+        text += f"\n\nمجموع گروه: {total_group:.1f} ساعت"
+
+    job = context.job
+    chat_id = job.context.get("chat_id")
+    if chat_id:
+        context.bot.send_message(chat_id=chat_id, text=text)
+
+def weekly_job_setup(dispatcher, chat_id):
+    job_queue = dispatcher.job_queue
+    job_queue.run_repeating(send_weekly_report, interval=7 * 24 * 3600, first=10, context={"chat_id": chat_id})
+
+def main():
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        logger.error("متغیر محیطی BOT_TOKEN ست نشده است.")
+        return
+
+    # بارگذاری داده اگر هست
+    global data
+    data = load_data()
+
+    updater = Updater(token, use_context=True)
+    dispatcher = updater.dispatcher
+
+    dispatcher.add_handler(CommandHandler("start", start))
+    dispatcher.add_handler(CommandHandler("log", log_hours))
+
+    def first_log_hook(update: Update, context: CallbackContext):
+        chat = update.effective_chat
+        if chat.type in ("group", "supergroup"):
+            jobs = dispatcher.job_queue.get_jobs_by_name(f"weekly_{chat.id}")
+            if not jobs:
+                weekly_job_setup(dispatcher, chat.id)
+
+    dispatcher.add_handler(CommandHandler("log", first_log_hook, run_async=False))
+
+    updater.start_polling()
+    updater.idle()
+
+if __name__ == "__main__":
+    main()
